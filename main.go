@@ -1,9 +1,11 @@
 package main
 
 import (
+	"fmt"
 	"log"
 	"os"
 	"os/signal"
+	"sort"
 	"strings"
 	"sync"
 	"syscall"
@@ -15,7 +17,6 @@ const (
 	rootPath      = dbus.ObjectPath("/org/airpods/battery")
 	batteryIface  = "org.bluez.BatteryProvider1"
 	providerMgr   = "org.bluez.BatteryProviderManager1"
-	adapterPath   = dbus.ObjectPath("/org/bluez/hci0")
 	bluezService  = "org.bluez"
 	bluezBatIface = "org.bluez.Battery1"
 	objMgrIface   = "org.freedesktop.DBus.ObjectManager"
@@ -31,7 +32,8 @@ type entry struct {
 type daemon struct {
 	conn        *dbus.Conn
 	mu          sync.Mutex
-	entries     map[string]*entry  // addr -> entry
+	adapter     dbus.ObjectPath   // e.g. /org/bluez/hci0; guarded by mu
+	entries     map[string]*entry // addr -> entry
 	aapMu       sync.Mutex
 	aapSessions map[string]*aapSession // addr -> session
 }
@@ -97,8 +99,43 @@ func (d *daemon) GetManagedObjects() (map[dbus.ObjectPath]map[string]map[string]
 	return result, nil
 }
 
-func addrToDevPath(addr string) dbus.ObjectPath {
-	return dbus.ObjectPath("/org/bluez/hci0/dev_" + strings.ReplaceAll(addr, ":", "_"))
+// devPathLocked returns the BlueZ object path of the device on the current
+// adapter. Caller must hold d.mu.
+func (d *daemon) devPathLocked(addr string) dbus.ObjectPath {
+	return dbus.ObjectPath(string(d.adapter) + "/dev_" + strings.ReplaceAll(addr, ":", "_"))
+}
+
+func (d *daemon) devPath(addr string) dbus.ObjectPath {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.devPathLocked(addr)
+}
+
+func (d *daemon) adapterPath() dbus.ObjectPath {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.adapter
+}
+
+// findAdapter returns the adapter that offers BatteryProviderManager1. The
+// adapter is not always hci0: the kernel numbers it anew when it comes back
+// after a reset, e.g. as hci1.
+func findAdapter(conn *dbus.Conn) (dbus.ObjectPath, error) {
+	var objects map[dbus.ObjectPath]map[string]map[string]dbus.Variant
+	if err := conn.Object(bluezService, "/").Call(objMgrIface+".GetManagedObjects", 0).Store(&objects); err != nil {
+		return "", err
+	}
+	var found []string
+	for path, ifaces := range objects {
+		if _, ok := ifaces[providerMgr]; ok {
+			found = append(found, string(path))
+		}
+	}
+	if len(found) == 0 {
+		return "", fmt.Errorf("no Bluetooth adapter with %s", providerMgr)
+	}
+	sort.Strings(found)
+	return dbus.ObjectPath(found[0]), nil
 }
 
 func addrToObjPath(addr string) dbus.ObjectPath {
@@ -118,7 +155,7 @@ func pathToAddr(path dbus.ObjectPath) string {
 func (d *daemon) addLocked(addr string, pct uint8) {
 	e := &entry{
 		objPath:    addrToObjPath(addr),
-		devicePath: addrToDevPath(addr),
+		devicePath: d.devPathLocked(addr),
 		percentage: pct,
 	}
 	d.entries[addr] = e
@@ -185,15 +222,17 @@ func (d *daemon) removeDevice(addr string) {
 }
 
 func (d *daemon) register() error {
-	return d.conn.Object(bluezService, adapterPath).Call(providerMgr+".RegisterBatteryProvider", 0, rootPath).Err
+	return d.conn.Object(bluezService, d.adapterPath()).Call(providerMgr+".RegisterBatteryProvider", 0, rootPath).Err
 }
 
 // reregister re-attaches the provider to a freshly (re)started bluetoothd,
-// whose BatteryProviderManager starts empty. Entries without a live AAP
+// whose BatteryProviderManager starts empty, on adapter, which may have a
+// new name (hci1 after an adapter reset). Entries without a live AAP
 // session were mirrored from the dead instance's Battery1 and are dropped;
 // its successor's signals rebuild them.
-func (d *daemon) reregister() {
+func (d *daemon) reregister(adapter dbus.ObjectPath) {
 	d.mu.Lock()
+	d.adapter = adapter
 	d.aapMu.Lock()
 	for addr := range d.entries {
 		if d.aapSessions[addr] == nil {
@@ -207,7 +246,7 @@ func (d *daemon) reregister() {
 		// Let systemd restart us: a cold start is known to register fine.
 		log.Fatalf("re-register after bluetoothd restart: %v", err)
 	}
-	log.Printf("bluetoothd restarted, re-registered with BatteryProviderManager")
+	log.Printf("bluetoothd restarted, re-registered with BatteryProviderManager on %s", adapter)
 }
 
 func (d *daemon) enumerateDevices() {
@@ -309,8 +348,8 @@ func (d *daemon) handleSignal(sig *dbus.Signal) {
 		}
 		path, _ := sig.Body[0].(dbus.ObjectPath)
 		ifaces, _ := sig.Body[1].(map[string]map[string]dbus.Variant)
-		if _, ok := ifaces[providerMgr]; ok && path == adapterPath {
-			d.reregister()
+		if _, ok := ifaces[providerMgr]; ok {
+			d.reregister(path)
 			return
 		}
 		addr := pathToAddr(path)
@@ -417,12 +456,18 @@ func main() {
 	sigCh := make(chan *dbus.Signal, 32)
 	conn.Signal(sigCh)
 
+	adapter, err := findAdapter(conn)
+	if err != nil {
+		log.Fatalf("find adapter: %v", err)
+	}
+	d.adapter = adapter
+
 	d.enumerateDevices()
 
 	if err := d.register(); err != nil {
 		log.Fatalf("RegisterBatteryProvider: %v", err)
 	}
-	log.Printf("registered with BlueZ BatteryProviderManager at %s", rootPath)
+	log.Printf("registered with BlueZ BatteryProviderManager on %s at %s", adapter, rootPath)
 
 	osSig := make(chan os.Signal, 1)
 	signal.Notify(osSig, syscall.SIGINT, syscall.SIGTERM)
@@ -441,7 +486,7 @@ func main() {
 			for _, s := range sessions {
 				s.close()
 			}
-			conn.Object(bluezService, adapterPath).Call(providerMgr+".UnregisterBatteryProvider", 0, rootPath)
+			conn.Object(bluezService, d.adapterPath()).Call(providerMgr+".UnregisterBatteryProvider", 0, rootPath)
 			log.Printf("unregistered, exiting")
 			return
 		}
