@@ -377,7 +377,7 @@ func (d *daemon) disconnectAAP(addr string) {
 // connectAppleAAP fetches Device1 properties for addr and starts AAP if it's
 // an Apple headphone. Runs D-Bus calls, so must be called in its own goroutine.
 func (d *daemon) connectAppleAAP(addr string) {
-	devPath := addrToDevPath(addr)
+	devPath := d.devPath(addr)
 	obj := d.conn.Object(bluezService, devPath)
 
 	var modalias string
